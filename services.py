@@ -191,17 +191,25 @@ def _get_battery_device_data(call: ServiceCall) -> HuaweiSolarInverterData:
     device_entry, entry = async_get_entry_id_for_service_call(call)
 
     device_datas: list[HuaweiSolarDeviceData] = entry.runtime_data[DATA_DEVICE_DATAS]
+    selected_identifiers = set(device_entry.identifiers)
+
+    # Acceptera både battery-ID och inverter-ID. BOLP-konfigurationen använder
+    # device-selektorn och kan ha sparat endera beroende på vald Huawei-enhet.
     for dd in device_datas:
         if not isinstance(dd, HuaweiSolarInverterData):
             continue
-        if not dd.connected_energy_storage:
+
+        inverter_identifiers = set(dd.device_info.identifiers or ())
+        if dd.ha_device_id == device_entry.id or selected_identifiers & inverter_identifiers:
+            if dd.connected_energy_storage:
+                return dd
+
+        connected = dd.connected_energy_storage
+        if not connected:
             continue
-        identifiers = dd.connected_energy_storage.identifiers
-        assert identifiers is not None
-        for identifier in identifiers:
-            for device_identifier in device_entry.identifiers:
-                if identifier == device_identifier:
-                    return dd
+        battery_identifiers = set(connected.identifiers or ())
+        if selected_identifiers & battery_identifiers:
+            return dd
 
     raise ServiceValidationError(
         translation_domain=DOMAIN,
@@ -407,6 +415,19 @@ def _request_configuration_refresh(
     )
 
 
+async def _set_register_or_raise(
+    dd: HuaweiSolarDeviceData,
+    register_name: RegisterName,
+    value: Any,
+) -> None:
+    """Write a register and fail the service if the inverter rejects or ignores it."""
+    success = await dd.device.set(register_name, value)
+    if success is not True:
+        raise HuaweiSolarServiceException(
+            f"Register write failed for {register_name}: requested {value!r}"
+        )
+
+
 async def forcible_charge(service_call: ServiceCall) -> None:
     """Start a forcible charge on the battery."""
     dd = get_battery_device_data(service_call)
@@ -418,16 +439,19 @@ async def forcible_charge(service_call: ServiceCall) -> None:
     if duration > 1440:
         raise ValueError("Maximum duration is 1440 minutes")
 
-    await dd.device.set(rn.STORAGE_FORCIBLE_CHARGE_POWER, power)
-    await dd.device.set(
+    await _set_register_or_raise(dd, rn.STORAGE_FORCIBLE_CHARGE_POWER, power)
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCED_CHARGING_AND_DISCHARGING_PERIOD,
         duration,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SETTING_MODE,
         rv.StorageForcibleChargeDischargeTargetMode.TIME,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_WRITE,
         rv.StorageForcibleChargeDischarge.CHARGE,
     )
@@ -449,16 +473,19 @@ async def forcible_discharge(service_call: ServiceCall) -> None:
     if duration > 1440:
         raise ValueError("Maximum duration is 1440 minutes")
 
-    await dd.device.set(rn.STORAGE_FORCIBLE_DISCHARGE_POWER, power)
-    await dd.device.set(
+    await _set_register_or_raise(dd, rn.STORAGE_FORCIBLE_DISCHARGE_POWER, power)
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCED_CHARGING_AND_DISCHARGING_PERIOD,
         duration,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SETTING_MODE,
         rv.StorageForcibleChargeDischargeTargetMode.TIME,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_WRITE,
         rv.StorageForcibleChargeDischarge.DISCHARGE,
     )
@@ -473,13 +500,19 @@ async def forcible_charge_soc(service_call: ServiceCall) -> None:
         service_call.data[DATA_POWER], dd, rn.STORAGE_MAXIMUM_CHARGE_POWER
     )
 
-    await dd.device.set(rn.STORAGE_FORCIBLE_CHARGE_POWER, power)
-    await dd.device.set(rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SOC, target_soc)
-    await dd.device.set(
+    await _set_register_or_raise(dd, rn.STORAGE_FORCIBLE_CHARGE_POWER, power)
+    await _set_register_or_raise(
+        dd,
+        rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SOC,
+        target_soc,
+    )
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SETTING_MODE,
         rv.StorageForcibleChargeDischargeTargetMode.SOC,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_WRITE,
         rv.StorageForcibleChargeDischarge.CHARGE,
     )
@@ -494,13 +527,19 @@ async def forcible_discharge_soc(service_call: ServiceCall) -> None:
         service_call.data[DATA_POWER], dd, rn.STORAGE_MAXIMUM_DISCHARGE_POWER
     )
 
-    await dd.device.set(rn.STORAGE_FORCIBLE_DISCHARGE_POWER, power)
-    await dd.device.set(rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SOC, target_soc)
-    await dd.device.set(
+    await _set_register_or_raise(dd, rn.STORAGE_FORCIBLE_DISCHARGE_POWER, power)
+    await _set_register_or_raise(
+        dd,
+        rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SOC,
+        target_soc,
+    )
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SETTING_MODE,
         rv.StorageForcibleChargeDischargeTargetMode.SOC,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_WRITE,
         rv.StorageForcibleChargeDischarge.DISCHARGE,
     )
@@ -510,16 +549,20 @@ async def forcible_discharge_soc(service_call: ServiceCall) -> None:
 async def stop_forcible_charge(service_call: ServiceCall) -> None:
     """Stop a forcible charge or discharge."""
     dd = get_battery_device_data(service_call)
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_WRITE,
         rv.StorageForcibleChargeDischarge.STOP,
     )
-    await dd.device.set(rn.STORAGE_FORCIBLE_DISCHARGE_POWER, 0)
-    await dd.device.set(
+    await _set_register_or_raise(dd, rn.STORAGE_FORCIBLE_CHARGE_POWER, 0)
+    await _set_register_or_raise(dd, rn.STORAGE_FORCIBLE_DISCHARGE_POWER, 0)
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCED_CHARGING_AND_DISCHARGING_PERIOD,
         0,
     )
-    await dd.device.set(
+    await _set_register_or_raise(
+        dd,
         rn.STORAGE_FORCIBLE_CHARGE_DISCHARGE_SETTING_MODE,
         rv.StorageForcibleChargeDischargeTargetMode.TIME,
     )
